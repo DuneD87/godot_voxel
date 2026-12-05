@@ -371,7 +371,19 @@ void FastNoise2::get_noise_2d_series(Span<const float> src_x, Span<const float> 
 			dst[i] = n[i];
 		}
 	} else {
-		_generator->GenPositionArray2D(dst.data(), dst.size(), src_x.data(), src_y.data(), 0, 0, _seed);
+		// GenPositionArray lee las posiciones de MIN_BUFFER_SIZE en MIN_BUFFER_SIZE, y la ultima carga es un vector
+		// entero aunque queden menos: con un tamano que no es multiplo lee hasta 15 floats despues del final, y si
+		// el buffer acaba al borde de una pagina el proceso muere (signal 11, sobre todo con AVX-512). El grueso va
+		// en multiplos, y el resto con los MIN_BUFFER_SIZE ultimos puntos, que estan dentro y dan lo mismo.
+		const unsigned int size = dst.size();
+		const unsigned int bulk = size - size % MIN_BUFFER_SIZE;
+		_generator->GenPositionArray2D(dst.data(), bulk, src_x.data(), src_y.data(), 0, 0, _seed);
+		if (bulk != size) {
+			const unsigned int tail = size - MIN_BUFFER_SIZE;
+			_generator->GenPositionArray2D(
+					dst.data() + tail, MIN_BUFFER_SIZE, src_x.data() + tail, src_y.data() + tail, 0, 0, _seed
+			);
+		}
 	}
 }
 
@@ -415,9 +427,24 @@ void FastNoise2::get_noise_3d_series(
 			dst[i] = n[i];
 		}
 	} else {
-		_generator->GenPositionArray3D(
-				dst.data(), dst.size(), src_x.data(), src_y.data(), src_z.data(), 0, 0, 0, _seed
-		);
+		// Ver get_noise_2d_series: sin leer despues del final de las posiciones.
+		const unsigned int size = dst.size();
+		const unsigned int bulk = size - size % MIN_BUFFER_SIZE;
+		_generator->GenPositionArray3D(dst.data(), bulk, src_x.data(), src_y.data(), src_z.data(), 0, 0, 0, _seed);
+		if (bulk != size) {
+			const unsigned int tail = size - MIN_BUFFER_SIZE;
+			_generator->GenPositionArray3D(
+					dst.data() + tail,
+					MIN_BUFFER_SIZE,
+					src_x.data() + tail,
+					src_y.data() + tail,
+					src_z.data() + tail,
+					0,
+					0,
+					0,
+					_seed
+			);
+		}
 	}
 }
 
