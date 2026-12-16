@@ -16,9 +16,13 @@ Resumen:
 - `VoxelInstanceGenerator.EMIT_FROM_SURFACE_LATTICE` (`lattice_seed`, `lattice_radius`): posiciones de una
   rejilla fija con ruido sobre una esfera-cubo alrededor del origen del instancer, no de la malla de cada
   bloque, y aleatorios por punto (filtros, giro, escala). Items en distintas bandas de LOD con la misma
-  semilla y densidad generan los mismos árboles: en landnam los relevos de bandas a ~500 m y ~1,1 km
-  cambiaban el 95 % de los árboles de sitio (ahora coincide el 99,5-100 %). ~20-30 µs por bloque y item
-  frente a 5-10 µs de `EMIT_FROM_FACES`, en los hilos de generación.
+  semilla y densidad comparten los rayos. Con ajuste al SDF se muestrea la altura sobre ese rayo antes
+  de filtrar por ruido y se estima la pendiente en el SDF con cuatro muestras. Hay que mantener el
+  paso radial `2 × search_distance / (sample_count − 1)` entre bandas. En landnam son 4 m y el
+  filtro de claros es el mismo en las tres. En la ladera de cave_test_02, entre 285 y 325 m,
+  pasaron de 93/606 a 0/570 los árboles de la banda 4 sin pareja de la misma semilla a 3 m en la 5.
+  El trabajo adicional de muestreo se hace al generar bloques. Los bloques guardados pueden conservar
+  las posiciones anteriores.
 
 `patches/godot/` lleva lo que hace falta cambiar en el propio Godot (hoy, que Jolt construya también las
 formas desactivadas al añadirlas). `build.sh` clona Godot si no está, aplica los parches, enlaza este

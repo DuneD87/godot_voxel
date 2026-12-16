@@ -31,6 +31,54 @@ const char *DENSITY_HINT_STRING = "0.0, 1.0, 0.01, or_greater";
 static const unsigned int GEN_SDF_SAMPLE_COUNT_MIN = 2;
 static const unsigned int GEN_SDF_SAMPLE_COUNT_MAX = 16;
 
+// The mesh normal can change enough between LODs to reject a whole stand on a hillside.
+// Estimate the SDF gradient with a tetrahedral stencil of fixed size (in voxel units),
+// only for survivors of the density graph. A constant field gives no usable slope.
+void sample_lattice_normals(
+		Span<const Vector3f> positions,
+		Span<Vector3f> normals,
+		Vector3f origin,
+		float block_size,
+		float search_distance,
+		VoxelGenerator &generator
+) {
+	ZN_PROFILE_SCOPE();
+	if (positions.size() == 0) {
+		return;
+	}
+	const Vector3f offsets[4] = {
+		Vector3f(2, 2, 2), Vector3f(2, -2, -2), Vector3f(-2, 2, -2), Vector3f(-2, -2, 2)
+	};
+	StdVector<float> x, y, z, sdf;
+	const size_t count = positions.size() * 4;
+	x.resize(count);
+	y.resize(count);
+	z.resize(count);
+	sdf.resize(count);
+	for (size_t i = 0; i < positions.size(); ++i) {
+		const Vector3f p = origin + positions[i];
+		for (unsigned int j = 0; j < 4; ++j) {
+			const Vector3f q = p + offsets[j];
+			x[4 * i + j] = q.x;
+			y[4 * i + j] = q.y;
+			z[4 * i + j] = q.z;
+		}
+	}
+	generator.generate_series(
+			to_span(x), to_span(y), to_span(z), VoxelBuffer::CHANNEL_SDF, to_span(sdf),
+			origin - Vector3f(search_distance + 2.f), origin + Vector3f(block_size + search_distance + 2.f)
+	);
+	for (size_t i = 0; i < positions.size(); ++i) {
+		Vector3f gradient(0.f);
+		for (unsigned int j = 0; j < 4; ++j) {
+			gradient += offsets[j] * sdf[4 * i + j];
+		}
+		if (math::length_squared(gradient) > 1e-10f) {
+			normals[i] = math::normalized(gradient);
+		}
+	}
+}
+
 // Repositions points by sampling SDF from the voxel generator, and putting them closer to a position where
 // the SDF crosses zero.
 // Side-effects:
@@ -53,7 +101,8 @@ void snap_surface_points_from_generator_sdf(
 		// Precalculated bounds within which input points are located. Does not have to be exact. Used for optimizing
 		// generator queries.
 		const Vector3f chunk_min_pos,
-		const Vector3f chunk_max_pos
+		const Vector3f chunk_max_pos,
+		const bool radial_lattice
 ) {
 	ZN_PROFILE_SCOPE();
 
@@ -94,6 +143,21 @@ void snap_surface_points_from_generator_sdf(
 			const unsigned int k0 = i * sample_count;
 			const Vector3f mid_pos_world = positions[i] + positions_origin_f;
 			const Vector3f normal = normals[i];
+
+			if (radial_lattice && search_distance > 0.f) {
+				// Anchor the sample planes to the planet, not to the mesh intersection. With
+				// the same spacing, overlapping searches then query exactly the same SDF values.
+				const float first = Math::floor(
+						(math::length(mid_pos_world) - search_distance) / distance_between_samples + 0.5f
+				);
+				for (unsigned int j = 0; j < sample_count; ++j) {
+					const Vector3f pos = normal * ((first + j) * distance_between_samples);
+					x_buffer[k0 + j] = pos.x;
+					y_buffer[k0 + j] = pos.y;
+					z_buffer[k0 + j] = pos.z;
+				}
+				continue;
+			}
 
 			const Vector3f min_pos = mid_pos_world - search_distance * normal;
 			const Vector3f max_pos = mid_pos_world + search_distance * normal;
@@ -136,7 +200,7 @@ void snap_surface_points_from_generator_sdf(
 		for (unsigned int j = 1; j < sd_samples.size(); ++j) {
 			const float sd = sd_samples[j];
 			const bool s1 = sd >= 0.f;
-			if (s0 != s1 && sd > 0.f) {
+			if (radial_lattice ? (sd_samples[j - 1] < 0.f && s1) : (s0 != s1 && sd > 0.f)) {
 				zero_cross_index = j;
 				break;
 			}
@@ -156,6 +220,15 @@ void snap_surface_points_from_generator_sdf(
 			} else {
 				zc_alpha = -sd0 / dsd;
 			}
+			if (radial_lattice) {
+				// Interpolate the actual samples. Applying the offset to the original mesh
+				// point would reintroduce the LOD-dependent fraction of a sample interval.
+				const size_t k = i * sample_count + i0;
+				const Vector3f a(x_buffer[k], y_buffer[k], z_buffer[k]);
+				const Vector3f b(x_buffer[k + 1], y_buffer[k + 1], z_buffer[k + 1]);
+				positions[i] = math::lerp(a, b, zc_alpha) - positions_origin_f;
+				continue;
+			}
 			// Compute offset
 			const float offset_distance_from_min = distance_between_samples * (static_cast<float>(i0) + zc_alpha);
 			positions[i] = positions[i] + (offset_distance_from_min - search_distance) * normals[i];
@@ -166,16 +239,21 @@ void snap_surface_points_from_generator_sdf(
 			// The instance is either buried, floating beyond the search distance, or spawned in a gap so small that
 			// samples were not precise enough to find it.
 			// Fallback to the smallest sample to approach it.
-			float min_sd = sd_samples[0];
+			float min_sd = Math::abs(sd_samples[0]);
 			unsigned int min_index = 0;
 			for (unsigned int j = 1; j < sd_samples.size(); ++j) {
 				const float sd = sd_samples[j];
 				if (Math::abs(sd) < min_sd) {
-					min_sd = sd;
+					min_sd = Math::abs(sd);
 					min_index = j;
 				}
 			}
 
+			if (radial_lattice) {
+				const size_t k = i * sample_count + min_index;
+				positions[i] = Vector3f(x_buffer[k], y_buffer[k], z_buffer[k]) - positions_origin_f;
+				continue;
+			}
 			const float offset_distance_from_min = distance_between_samples * static_cast<float>(min_index);
 			positions[i] = positions[i] + (offset_distance_from_min - search_distance) * normals[i];
 
@@ -885,6 +963,7 @@ void generate_points_from_surface_lattice(
 		const float density,
 		const float lattice_radius,
 		const uint64_t lattice_seed,
+		const bool radial_snap,
 		StdVector<Vector3f> &out_positions,
 		StdVector<Vector3f> &out_normals,
 		StdVector<uint64_t> &out_ids,
@@ -1081,11 +1160,15 @@ void generate_points_from_surface_lattice(
 							float(dir.x * t - origin.x), float(dir.y * t - origin.y), float(dir.z * t - origin.z)
 					);
 					const Vector3f bary = Vector3f(float(w0), float(w1), float(w2));
-					const Vector3f n = math::interpolate_triangle(
-							to_vec3f(mesh_normals[i0]), to_vec3f(mesh_normals[i1]), to_vec3f(mesh_normals[i2]), bary
-					);
 					out_positions.push_back(pos);
-					out_normals.push_back(n);
+					if (radial_snap) {
+						// Keep the exact same ray for this id regardless of mesh or block origin.
+						out_normals.push_back(math::normalized(Vector3f(dir.x, dir.y, dir.z)));
+					} else {
+						out_normals.push_back(math::interpolate_triangle(
+								to_vec3f(mesh_normals[i0]), to_vec3f(mesh_normals[i1]), to_vec3f(mesh_normals[i2]), bary
+						));
+					}
 					out_ids.push_back(c.id);
 					if (out_indices != nullptr) {
 						out_indices->push_back(ii);
@@ -1293,6 +1376,8 @@ void VoxelInstanceGenerator::generate_transforms(
 	barycentrics.clear();
 
 	const bool lattice = _emit_mode == EMIT_FROM_SURFACE_LATTICE;
+	const bool snap = _gen_sdf_snap_settings.enabled && voxel_generator.is_valid();
+	const bool snap_lattice = lattice && snap && voxel_generator->supports_series_generation();
 	StdVector<uint64_t> &id_cache = g_id_cache;
 	id_cache.clear();
 
@@ -1390,6 +1475,7 @@ void VoxelInstanceGenerator::generate_transforms(
 					_density,
 					_lattice_radius,
 					uint64_t(uint32_t(_lattice_seed)),
+					snap_lattice,
 					vertex_cache,
 					normal_cache,
 					id_cache,
@@ -1459,6 +1545,28 @@ void VoxelInstanceGenerator::generate_transforms(
 	}
 
 	StdVector<float> &noise_cache = g_noise_cache;
+
+	// The lattice fixes the ray, but the mesh intersection is LOD-dependent. Snap on that
+	// ray before testing the density graph (e.g. the surface mask rejects buried points).
+	const Vector3f origin = to_vec3f(mesh_block_origin_d);
+	// Rounding to the nearest first sample shifts the search by at most half a step.
+	const float snap_margin = snap_lattice ? _gen_sdf_snap_settings.search_distance * 2.f : 0.f;
+	auto snap_points = [&]() {
+		snap_surface_points_from_generator_sdf(
+				to_span(vertex_cache),
+				to_span(normal_cache),
+				mesh_block_origin_d,
+				**voxel_generator,
+				_gen_sdf_snap_settings.search_distance,
+				_gen_sdf_snap_settings.sample_count,
+				origin - Vector3f(snap_margin),
+				origin + Vector3f(block_size + snap_margin),
+				snap_lattice
+		);
+	};
+	if (snap_lattice) {
+		snap_points();
+	}
 
 	// Filter out by noise graph
 	if (noise_graph.is_valid()) {
@@ -1565,23 +1673,6 @@ void VoxelInstanceGenerator::generate_transforms(
 		}
 	}
 
-	// snap from generator SDF
-	if (_gen_sdf_snap_settings.enabled && voxel_generator.is_valid()) {
-		const Vector3f min_pos = to_vec3f(mesh_block_origin_d);
-		const Vector3f max_pos = min_pos + Vector3f(block_size);
-
-		snap_surface_points_from_generator_sdf(
-				to_span(vertex_cache),
-				to_span(normal_cache),
-				mesh_block_origin_d,
-				**voxel_generator,
-				_gen_sdf_snap_settings.search_distance,
-				_gen_sdf_snap_settings.sample_count,
-				min_pos,
-				max_pos
-		);
-	}
-
 	const float vertical_alignment = _vertical_alignment;
 	const float scale_min = _min_scale;
 	const float scale_range = _max_scale - _min_scale;
@@ -1589,6 +1680,17 @@ void VoxelInstanceGenerator::generate_transforms(
 	const float offset_along_normal = _offset_along_normal;
 
 	const bool slope_filter_active = _min_slope_degrees != 0.f || _max_slope_degrees != 180.f;
+	if (snap_lattice) {
+		if (slope_filter_active || vertical_alignment < 1.f) {
+			sample_lattice_normals(
+					to_span(vertex_cache), to_span(normal_cache), origin, block_size,
+					snap_margin, **voxel_generator
+			);
+		}
+	} else if (snap) {
+		snap_points();
+	}
+
 	const AngularFalloffRange slope_filter(
 			_min_slope_degrees, _max_slope_degrees, _min_slope_falloff_degrees, _max_slope_falloff_degrees
 	);
