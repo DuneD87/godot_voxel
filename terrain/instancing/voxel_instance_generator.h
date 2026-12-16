@@ -32,6 +32,11 @@ public:
 		// Slower, but tries to not assume the area of triangles.
 		EMIT_FROM_FACES,
 		EMIT_ONE_PER_TRIANGLE,
+		// Points from a fixed jittered lattice over a cube-sphere around the instancer origin (Landnam): the same
+		// world points come out of any block, LOD and mesh that covers them, and per-instance randoms (filters,
+		// rotation, scale) come from each point's hash. Items on different LOD bands sharing `lattice_seed` and
+		// density produce the same instances. Requires `lattice_radius` (spacing reference, planet radius).
+		EMIT_FROM_SURFACE_LATTICE,
 
 		EMIT_MODE_COUNT
 	};
@@ -80,6 +85,12 @@ public:
 
 	void set_jitter(const float p_jitter);
 	float get_jitter() const;
+
+	void set_lattice_seed(const int p_seed);
+	int get_lattice_seed() const;
+
+	void set_lattice_radius(const float p_radius);
+	float get_lattice_radius() const;
 
 	void set_triangle_area_threshold(const float p_threshold);
 	float get_triangle_area_threshold() const;
@@ -192,6 +203,8 @@ private:
 	float _density = 0.1f;
 	float _jitter = 1.f;
 	float _triangle_area_threshold_lod0 = 0.f;
+	int _lattice_seed = 0;
+	float _lattice_radius = 0.f;
 	float _vertical_alignment = 1.f;
 	float _min_scale = 1.f;
 	float _max_scale = 1.f;

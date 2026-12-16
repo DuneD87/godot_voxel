@@ -13,6 +13,12 @@ Resumen:
   `VoxelLodTerrain.shadow_casting_max_lod` y contadores acumulados en `get_statistics()`.
 - `VoxelLodTerrain.lod_hysteresis` (streaming por cajas): ir y volver sobre el borde de un bloque ya no
   descarga y vuelve a mallar una franja de bloques cada vez. Por defecto 0, como el original.
+- `VoxelInstanceGenerator.EMIT_FROM_SURFACE_LATTICE` (`lattice_seed`, `lattice_radius`): posiciones de una
+  rejilla fija con ruido sobre una esfera-cubo alrededor del origen del instancer, no de la malla de cada
+  bloque, y aleatorios por punto (filtros, giro, escala). Items en distintas bandas de LOD con la misma
+  semilla y densidad generan los mismos árboles: en landnam los relevos de bandas a ~500 m y ~1,1 km
+  cambiaban el 95 % de los árboles de sitio (ahora coincide el 99,5-100 %). ~20-30 µs por bloque y item
+  frente a 5-10 µs de `EMIT_FROM_FACES`, en los hilos de generación.
 
 `patches/godot/` lleva lo que hace falta cambiar en el propio Godot (hoy, que Jolt construya también las
 formas desactivadas al añadirlas). `build.sh` clona Godot si no está, aplica los parches, enlaza este

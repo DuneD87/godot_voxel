@@ -823,11 +823,290 @@ MeshData parse_arrays(
 	return { vertices, normals, tex_attribs, mesh_indices };
 }
 
+// --- Surface lattice (Landnam) -------------------------------------------------------------------------------------
+// Points of a fixed jittered lattice over a cube-sphere centered on the instancer origin. Each face of the cube uses
+// equiangular coordinates (alpha, beta) in [-pi/4, pi/4]; the lattice has square cells of `cell` radians, one point per
+// cell at a hashed position, kept with a probability equal to the cell's relative solid angle (1 at the face center,
+// 0.71 at edge midpoints) so the density on the sphere is uniform. A mesh triangle claims the points whose ray from the
+// center crosses it: the gnomonic projection of a flat triangle onto a face plane is a triangle, so the test is 2D.
+// Any block, LOD or mesh covering a point emits it, at the height of its own mesh (the SDF snap evens that out).
+
+struct LatticeD3 {
+	double x, y, z;
+	inline double operator[](int i) const {
+		return i == 0 ? x : (i == 1 ? y : z);
+	}
+};
+
+static inline LatticeD3 lattice_sub(const LatticeD3 &a, const LatticeD3 &b) {
+	return { a.x - b.x, a.y - b.y, a.z - b.z };
+}
+
+static inline LatticeD3 lattice_cross(const LatticeD3 &a, const LatticeD3 &b) {
+	return { a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x };
+}
+
+static inline double lattice_dot(const LatticeD3 &a, const LatticeD3 &b) {
+	return a.x * b.x + a.y * b.y + a.z * b.z;
+}
+
+// splitmix64 finalizer
+static inline uint64_t lattice_hash(uint64_t x) {
+	x += 0x9e3779b97f4a7c15ULL;
+	x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+	x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+	return x ^ (x >> 31);
+}
+
+// [0, 1)
+static inline double lattice_unit(uint64_t h) {
+	return double(h >> 11) * (1.0 / 9007199254740992.0);
+}
+
+static inline int lattice_face_of(const LatticeD3 &p) {
+	const double ax = Math::abs(p.x);
+	const double ay = Math::abs(p.y);
+	const double az = Math::abs(p.z);
+	if (ax >= ay && ax >= az) {
+		return p.x >= 0.0 ? 0 : 1;
+	}
+	if (ay >= az) {
+		return p.y >= 0.0 ? 2 : 3;
+	}
+	return p.z >= 0.0 ? 4 : 5;
+}
+
+void generate_points_from_surface_lattice(
+		Span<const Vector3> mesh_vertices,
+		Span<const Vector3> mesh_normals,
+		Span<const int32_t> mesh_indices,
+		const Vector3i grid_position,
+		const float block_size,
+		const float density,
+		const float lattice_radius,
+		const uint64_t lattice_seed,
+		StdVector<Vector3f> &out_positions,
+		StdVector<Vector3f> &out_normals,
+		StdVector<uint64_t> &out_ids,
+		StdVector<uint32_t> *out_indices,
+		StdVector<float> *out_barycentrics
+) {
+	ZN_PROFILE_SCOPE();
+	if (density <= 0.f || lattice_radius <= 0.f || mesh_vertices.size() == 0) {
+		return;
+	}
+	const double quarter = Math::PI / 4.0;
+	// Cell size in radians: one point per (1 / density) m² at the face center, on a sphere of `lattice_radius`.
+	const double cell = (1.0 / Math::sqrt(double(density))) / double(lattice_radius);
+	const double inv_cell = 1.0 / cell;
+	const LatticeD3 origin = { double(grid_position.x) * block_size, double(grid_position.y) * block_size,
+		double(grid_position.z) * block_size };
+	const uint64_t seed_hash = lattice_hash(lattice_seed ^ 0x4c414e444e414d00ULL);
+
+	// Per vertex: position relative to the instancer and its own face.
+	static thread_local StdVector<LatticeD3> tls_points;
+	static thread_local StdVector<uint8_t> tls_vertex_faces;
+	StdVector<LatticeD3> &points = tls_points;
+	StdVector<uint8_t> &vertex_faces = tls_vertex_faces;
+	const unsigned int vertex_count = mesh_vertices.size();
+	points.resize(vertex_count);
+	vertex_faces.resize(vertex_count);
+	uint8_t face_mask = 0;
+	for (unsigned int k = 0; k < vertex_count; ++k) {
+		const Vector3 &v = mesh_vertices[k];
+		points[k] = { origin.x + v.x, origin.y + v.y, origin.z + v.z };
+		vertex_faces[k] = uint8_t(lattice_face_of(points[k]));
+		face_mask |= uint8_t(1 << vertex_faces[k]);
+	}
+
+	// Gnomonic and angular coordinates of every vertex in the face being processed (valid when the vertex is on the
+	// positive side of that face's axis).
+	static thread_local StdVector<double> tls_ga;
+	static thread_local StdVector<double> tls_gb;
+	static thread_local StdVector<double> tls_alpha;
+	static thread_local StdVector<double> tls_beta;
+	static thread_local StdVector<uint8_t> tls_valid;
+	StdVector<double> &ga = tls_ga;
+	StdVector<double> &gb = tls_gb;
+	StdVector<double> &alpha_of = tls_alpha;
+	StdVector<double> &beta_of = tls_beta;
+	StdVector<uint8_t> &valid = tls_valid;
+	ga.resize(vertex_count);
+	gb.resize(vertex_count);
+	alpha_of.resize(vertex_count);
+	beta_of.resize(vertex_count);
+	valid.resize(vertex_count);
+
+	// Lattice candidates of the block in the current face, one per cell: gnomonic position, kept or not, id.
+	struct Candidate {
+		double a;
+		double b;
+		uint64_t id;
+		bool kept;
+	};
+	static thread_local StdVector<Candidate> tls_candidates;
+	StdVector<Candidate> &candidates = tls_candidates;
+
+	const int triangle_count = mesh_indices.size() / 3;
+
+	for (int f = 0; f < 6; ++f) {
+		// A point belongs to exactly one face, so trying each face whose projection is valid for a whole triangle
+		// counts every crossing point once, also for triangles across face seams.
+		if ((face_mask & (1 << f)) == 0) {
+			continue;
+		}
+		const int axis = f / 2;
+		const double sign = (f & 1) ? -1.0 : 1.0;
+		const int axis_u = (axis + 1) % 3;
+		const int axis_v = (axis + 2) % 3;
+
+		double alpha_min = quarter;
+		double alpha_max = -quarter;
+		double beta_min = quarter;
+		double beta_max = -quarter;
+		for (unsigned int k = 0; k < vertex_count; ++k) {
+			const double major = sign * points[k][axis];
+			valid[k] = major > 1e-6 ? 1 : 0;
+			if (!valid[k]) {
+				continue;
+			}
+			ga[k] = points[k][axis_u] / major;
+			gb[k] = points[k][axis_v] / major;
+			alpha_of[k] = Math::atan(ga[k]);
+			beta_of[k] = Math::atan(gb[k]);
+			alpha_min = math::min(alpha_min, alpha_of[k]);
+			alpha_max = math::max(alpha_max, alpha_of[k]);
+			beta_min = math::min(beta_min, beta_of[k]);
+			beta_max = math::max(beta_max, beta_of[k]);
+		}
+		const int64_t ci0 = int64_t(Math::floor(math::max(alpha_min, -quarter) * inv_cell));
+		const int64_t ci1 = int64_t(Math::floor(math::min(alpha_max, quarter) * inv_cell));
+		const int64_t cj0 = int64_t(Math::floor(math::max(beta_min, -quarter) * inv_cell));
+		const int64_t cj1 = int64_t(Math::floor(math::min(beta_max, quarter) * inv_cell));
+		if (ci1 < ci0 || cj1 < cj0) {
+			continue;
+		}
+		const int64_t columns = ci1 - ci0 + 1;
+		const int64_t rows = cj1 - cj0 + 1;
+		if (columns * rows > 1 << 20) {
+			ZN_PRINT_ERROR_ONCE("Surface lattice: too many cells in one block (density too high?)");
+			continue;
+		}
+
+		candidates.resize(columns * rows);
+		for (int64_t j = cj0; j <= cj1; ++j) {
+			for (int64_t i = ci0; i <= ci1; ++i) {
+				Candidate &c = candidates[(j - cj0) * columns + (i - ci0)];
+				const uint64_t key = (uint64_t(uint32_t(int32_t(i))) << 32) | uint64_t(uint32_t(int32_t(j)));
+				const uint64_t h0 = lattice_hash(key ^ seed_hash ^ (uint64_t(f + 1) * 0x632be59bd9b4e019ULL));
+				const uint64_t h1 = lattice_hash(h0);
+				const uint64_t h2 = lattice_hash(h1);
+				const double alpha = (double(i) + lattice_unit(h0)) * cell;
+				const double beta = (double(j) + lattice_unit(h1)) * cell;
+				c.kept = false;
+				if (alpha < -quarter || alpha >= quarter || beta < -quarter || beta >= quarter) {
+					continue;
+				}
+				c.a = Math::tan(alpha);
+				c.b = Math::tan(beta);
+				// Equal density on the sphere: keep with the relative solid angle of the cell.
+				const double aa = 1.0 + c.a * c.a;
+				const double bb = 1.0 + c.b * c.b;
+				c.kept = lattice_unit(h2) < aa * bb / Math::pow(aa + bb - 1.0, 1.5);
+				c.id = lattice_hash(h2 ^ 0x5bd1e9955bd1e995ULL);
+			}
+		}
+
+		for (int triangle_index = 0; triangle_index < triangle_count; ++triangle_index) {
+			const uint32_t ii = triangle_index * 3;
+			const int i0 = mesh_indices[ii];
+			const int i1 = mesh_indices[ii + 1];
+			const int i2 = mesh_indices[ii + 2];
+			if (vertex_faces[i0] != f && vertex_faces[i1] != f && vertex_faces[i2] != f) {
+				continue;
+			}
+			if (!valid[i0] || !valid[i1] || !valid[i2]) {
+				continue;
+			}
+
+			const int64_t ti0 = math::max(ci0, int64_t(Math::floor(math::min(alpha_of[i0], math::min(alpha_of[i1], alpha_of[i2])) * inv_cell)));
+			const int64_t ti1 = math::min(ci1, int64_t(Math::floor(math::max(alpha_of[i0], math::max(alpha_of[i1], alpha_of[i2])) * inv_cell)));
+			const int64_t tj0 = math::max(cj0, int64_t(Math::floor(math::min(beta_of[i0], math::min(beta_of[i1], beta_of[i2])) * inv_cell)));
+			const int64_t tj1 = math::min(cj1, int64_t(Math::floor(math::max(beta_of[i0], math::max(beta_of[i1], beta_of[i2])) * inv_cell)));
+			if (ti1 < ti0 || tj1 < tj0) {
+				continue;
+			}
+
+			// 2D barycentric setup in gnomonic coordinates.
+			const double e0a = ga[i1] - ga[i0];
+			const double e0b = gb[i1] - gb[i0];
+			const double e1a = ga[i2] - ga[i0];
+			const double e1b = gb[i2] - gb[i0];
+			const double det = e0a * e1b - e1a * e0b;
+			if (Math::abs(det) <= 1e-18) {
+				continue;
+			}
+			const double inv_det = 1.0 / det;
+			const LatticeD3 &p0 = points[i0];
+			const LatticeD3 plane_normal = lattice_cross(lattice_sub(points[i1], p0), lattice_sub(points[i2], p0));
+			const double plane_d = lattice_dot(plane_normal, p0);
+
+			for (int64_t j = tj0; j <= tj1; ++j) {
+				for (int64_t i = ti0; i <= ti1; ++i) {
+					const Candidate &c = candidates[(j - cj0) * columns + (i - ci0)];
+					if (!c.kept) {
+						continue;
+					}
+					const double da = c.a - ga[i0];
+					const double db = c.b - gb[i0];
+					const double w1 = (da * e1b - e1a * db) * inv_det;
+					const double w2 = (e0a * db - da * e0b) * inv_det;
+					const double w0 = 1.0 - w1 - w2;
+					// Half-open on two edges so a point on a shared edge goes to one triangle.
+					if (w0 < 0.0 || w1 < 0.0 || w2 < 0.0 || (w1 == 0.0 && w2 > 0.0) || (w2 == 0.0 && w0 > 0.0)) {
+						continue;
+					}
+
+					LatticeD3 dir;
+					double *d = &dir.x;
+					d[axis] = sign;
+					d[axis_u] = c.a;
+					d[axis_v] = c.b;
+					const double along = lattice_dot(plane_normal, dir);
+					if (Math::abs(along) <= 1e-12) {
+						continue;
+					}
+					const double t = plane_d / along;
+					const Vector3f pos(
+							float(dir.x * t - origin.x), float(dir.y * t - origin.y), float(dir.z * t - origin.z)
+					);
+					const Vector3f bary = Vector3f(float(w0), float(w1), float(w2));
+					const Vector3f n = math::interpolate_triangle(
+							to_vec3f(mesh_normals[i0]), to_vec3f(mesh_normals[i1]), to_vec3f(mesh_normals[i2]), bary
+					);
+					out_positions.push_back(pos);
+					out_normals.push_back(n);
+					out_ids.push_back(c.id);
+					if (out_indices != nullptr) {
+						out_indices->push_back(ii);
+					}
+					if (out_barycentrics != nullptr) {
+						out_barycentrics->push_back(bary.x);
+						out_barycentrics->push_back(bary.y);
+						out_barycentrics->push_back(bary.z);
+					}
+				}
+			}
+		}
+	}
+}
+
 void filter_instances_by_octant(
 		StdVector<Vector3f> &instance_positions,
 		StdVector<Vector3f> &instance_normals,
 		StdVector<uint32_t> *instance_indices,
 		StdVector<float> *instance_barycentrics,
+		StdVector<uint64_t> *instance_ids,
 		const float block_size,
 		const uint8_t octant_mask
 ) {
@@ -839,6 +1118,9 @@ void filter_instances_by_octant(
 		if ((octant_mask & (1 << octant_index)) == 0) {
 			unordered_remove(instance_positions, i);
 			unordered_remove(instance_normals, i);
+			if (instance_ids != nullptr) {
+				unordered_remove(*instance_ids, i);
+			}
 			if (instance_indices != nullptr) {
 				unordered_remove(*instance_indices, i);
 			}
@@ -996,6 +1278,8 @@ void VoxelInstanceGenerator::generate_transforms(
 	// static thread_local StdVector<float> g_noise_graph_output_cache;
 
 	static thread_local StdVector<float> g_barycentrics_cache;
+	// Per-point ids of EMIT_FROM_SURFACE_LATTICE (parallel to vertex_cache), seeds of the per-instance randoms.
+	static thread_local StdVector<uint64_t> g_id_cache;
 
 	StdVector<Vector3f> &vertex_cache = g_vertex_cache;
 	StdVector<Vector3f> &normal_cache = g_normal_cache;
@@ -1007,6 +1291,10 @@ void VoxelInstanceGenerator::generate_transforms(
 	normal_cache.clear();
 	index_cache.clear();
 	barycentrics.clear();
+
+	const bool lattice = _emit_mode == EMIT_FROM_SURFACE_LATTICE;
+	StdVector<uint64_t> &id_cache = g_id_cache;
+	id_cache.clear();
 
 	const bool voxel_material_filter_enabled = _voxel_material_filter_enabled;
 	const uint32_t voxel_material_filter_mask = _voxel_material_filter_mask;
@@ -1092,6 +1380,24 @@ void VoxelInstanceGenerator::generate_transforms(
 			);
 			break;
 
+		case EMIT_FROM_SURFACE_LATTICE:
+			generate_points_from_surface_lattice(
+					mesh.vertices,
+					mesh.normals,
+					mesh.indices,
+					grid_position,
+					block_size,
+					_density,
+					_lattice_radius,
+					uint64_t(uint32_t(_lattice_seed)),
+					vertex_cache,
+					normal_cache,
+					id_cache,
+					index_cache_used ? &index_cache : nullptr,
+					barycentrics_used ? &barycentrics : nullptr
+			);
+			break;
+
 		default:
 			ZN_CRASH();
 	}
@@ -1112,12 +1418,16 @@ void VoxelInstanceGenerator::generate_transforms(
 				normal_cache,
 				index_cache_used ? &index_cache : nullptr,
 				barycentrics_used ? &barycentrics : nullptr,
+				lattice ? &id_cache : nullptr,
 				block_size,
 				octant_mask
 		);
 	}
 
-	if (voxel_material_filter_enabled) {
+	if (voxel_material_filter_enabled && lattice) {
+		// The material filter does not carry the per-point ids.
+		ZN_PRINT_ERROR_ONCE("Voxel material filter is not supported with EMIT_FROM_SURFACE_LATTICE, ignored");
+	} else if (voxel_material_filter_enabled) {
 		filter_instances_by_voxel_materials(
 				vertex_cache,
 				normal_cache,
@@ -1221,6 +1531,9 @@ void VoxelInstanceGenerator::generate_transforms(
 					unordered_remove(vertex_cache, i);
 					unordered_remove(normal_cache, i);
 					unordered_remove(noise_cache, i);
+					if (lattice) {
+						unordered_remove(id_cache, i);
+					}
 					// We don't use the index cache after this... for now
 					// if (index_cache_used) {
 					// 	unordered_remove(index_cache, i);
@@ -1232,12 +1545,15 @@ void VoxelInstanceGenerator::generate_transforms(
 		} else {
 			for (size_t i = 0; i < vertex_cache.size();) {
 				const float n = noise_cache[i];
-				const float r = pcg1.randf();
+				const float r = lattice ? float(lattice_unit(lattice_hash(id_cache[i] ^ 0x6e6f697365ULL))) : pcg1.randf();
 				const float d = n / falloff;
 				if (d < 0.f || r > d * d) {
 					unordered_remove(vertex_cache, i);
 					unordered_remove(normal_cache, i);
 					unordered_remove(noise_cache, i);
+					if (lattice) {
+						unordered_remove(id_cache, i);
+					}
 					// We don't use the index cache after this... for now
 					// if (index_cache_used) {
 					// 	unordered_remove(index_cache, i);
@@ -1287,6 +1603,10 @@ void VoxelInstanceGenerator::generate_transforms(
 
 	// Calculate orientations and scales
 	for (size_t vertex_index = 0; vertex_index < vertex_cache.size(); ++vertex_index) {
+		if (lattice) {
+			// Same point, same filters, rotation and scale, whatever block or LOD emits it.
+			pcg1.seed(id_cache[vertex_index]);
+		}
 		Transform3f t;
 		t.origin = vertex_cache[vertex_index];
 
@@ -1480,6 +1800,31 @@ void VoxelInstanceGenerator::set_jitter(const float p_jitter) {
 
 float VoxelInstanceGenerator::get_jitter() const {
 	return _jitter;
+}
+
+void VoxelInstanceGenerator::set_lattice_seed(const int p_seed) {
+	if (p_seed == _lattice_seed) {
+		return;
+	}
+	_lattice_seed = p_seed;
+	emit_changed();
+}
+
+int VoxelInstanceGenerator::get_lattice_seed() const {
+	return _lattice_seed;
+}
+
+void VoxelInstanceGenerator::set_lattice_radius(const float p_radius) {
+	const float radius = math::max(p_radius, 0.f);
+	if (radius == _lattice_radius) {
+		return;
+	}
+	_lattice_radius = radius;
+	emit_changed();
+}
+
+float VoxelInstanceGenerator::get_lattice_radius() const {
+	return _lattice_radius;
 }
 
 void VoxelInstanceGenerator::set_triangle_area_threshold(const float p_threshold) {
@@ -2007,6 +2352,11 @@ void VoxelInstanceGenerator::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_jitter", "jitter"), &Self::set_jitter);
 	ClassDB::bind_method(D_METHOD("get_jitter"), &Self::get_jitter);
 
+	ClassDB::bind_method(D_METHOD("set_lattice_seed", "seed"), &Self::set_lattice_seed);
+	ClassDB::bind_method(D_METHOD("get_lattice_seed"), &Self::get_lattice_seed);
+	ClassDB::bind_method(D_METHOD("set_lattice_radius", "radius"), &Self::set_lattice_radius);
+	ClassDB::bind_method(D_METHOD("get_lattice_radius"), &Self::get_lattice_radius);
+
 	ClassDB::bind_method(D_METHOD("set_triangle_area_threshold", "threshold"), &Self::set_triangle_area_threshold);
 	ClassDB::bind_method(D_METHOD("get_triangle_area_threshold"), &Self::get_triangle_area_threshold);
 
@@ -2113,9 +2463,16 @@ void VoxelInstanceGenerator::_bind_methods() {
 	ADD_GROUP("Emission", "");
 
 	ADD_PROPERTY(
-			PropertyInfo(Variant::INT, "emit_mode", PROPERTY_HINT_ENUM, "Vertices,FacesFast,Faces,OnePerTriangle"),
+			PropertyInfo(Variant::INT, "emit_mode", PROPERTY_HINT_ENUM, "Vertices,FacesFast,Faces,OnePerTriangle,SurfaceLattice"),
 			"set_emit_mode",
 			"get_emit_mode"
+	);
+
+	ADD_PROPERTY(PropertyInfo(Variant::INT, "lattice_seed"), "set_lattice_seed", "get_lattice_seed");
+	ADD_PROPERTY(
+			PropertyInfo(Variant::FLOAT, "lattice_radius", PROPERTY_HINT_RANGE, "0,10000000,1,or_greater"),
+			"set_lattice_radius",
+			"get_lattice_radius"
 	);
 
 	ADD_PROPERTY(
@@ -2292,6 +2649,7 @@ void VoxelInstanceGenerator::_bind_methods() {
 	BIND_ENUM_CONSTANT(EMIT_FROM_FACES_FAST);
 	BIND_ENUM_CONSTANT(EMIT_FROM_FACES);
 	BIND_ENUM_CONSTANT(EMIT_ONE_PER_TRIANGLE);
+	BIND_ENUM_CONSTANT(EMIT_FROM_SURFACE_LATTICE);
 	BIND_ENUM_CONSTANT(EMIT_MODE_COUNT);
 
 	BIND_ENUM_CONSTANT(DISTRIBUTION_LINEAR);
