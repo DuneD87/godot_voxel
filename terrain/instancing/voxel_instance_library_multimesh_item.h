@@ -111,6 +111,11 @@ public:
 	bool get_hide_beyond_max_lod() const;
 	void set_hide_beyond_max_lod(bool enabled);
 
+	// Positive: apply the mesh LOD ratios to this range from the nearest point of the block.
+	// Zero: use the terrain LOD distance from the center, as usual.
+	void set_mesh_lod_range_from_bounds(float distance);
+	float get_mesh_lod_range_from_bounds() const { return _mesh_lod_range_from_bounds; }
+
 	void set_removal_behavior(const RemovalBehavior rb);
 	RemovalBehavior get_removal_behavior() const;
 
@@ -227,6 +232,7 @@ private:
 	Ref<PackedScene> _scene;
 	// This may be used if the terrain has no LOD or the item is on its last LOD
 	bool _hide_beyond_max_lod = false;
+	float _mesh_lod_range_from_bounds = 0.f;
 	FixedArray<float, MAX_MESH_LODS> _mesh_lod_max_distance_ratios;
 
 	RemovalBehavior _removal_behavior = REMOVAL_BEHAVIOR_NONE;

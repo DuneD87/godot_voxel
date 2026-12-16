@@ -13,6 +13,11 @@ Resumen:
   `VoxelLodTerrain.shadow_casting_max_lod` y contadores acumulados en `get_statistics()`.
 - `VoxelLodTerrain.lod_hysteresis` (streaming por cajas): ir y volver sobre el borde de un bloque ya no
   descarga y vuelve a mallar una franja de bloques cada vez. Por defecto 0, como el original.
+- `VoxelInstanceLibraryMultiMeshItem.mesh_lod_range_from_bounds` (unidades de vóxel). Con un valor
+  positivo, los ratios de malla multiplican este alcance y se mide desde el punto de la caja del
+  bloque más próximo a la cámara. Permite conservar los bloques de árboles hasta el final del
+  fundido por instancia sin dibujar todos los bloques de una esfera ampliada en media diagonal.
+  Con 0 se mantienen la distancia al centro y el alcance del LOD del terreno.
 - `VoxelInstanceGenerator.EMIT_FROM_SURFACE_LATTICE` (`lattice_seed`, `lattice_radius`): posiciones de una
   rejilla fija con ruido sobre una esfera-cubo alrededor del origen del instancer, no de la malla de cada
   bloque, y aleatorios por punto (filtros, giro, escala). Items en distintas bandas de LOD con la misma

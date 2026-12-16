@@ -590,7 +590,8 @@ void VoxelInstancer::process_mesh_lods() {
 			const int lod_index = item->get_lod_index();
 
 			Span<const float> distance_ratios = item->get_mesh_lod_distance_ratios();
-			const float max_distance = _mesh_lod_distances[lod_index];
+			const float bounds_range = item->get_mesh_lod_range_from_bounds();
+			const float max_distance = bounds_range > 0.f ? bounds_range : _mesh_lod_distances[lod_index];
 
 			// #ifdef DEBUG_ENABLED
 			// 		ERR_FAIL_COND(mesh_lod_count < VoxelInstanceLibraryMultiMeshItem::MAX_MESH_LODS);
@@ -601,7 +602,14 @@ void VoxelInstancer::process_mesh_lods() {
 			const int lod_block_size = block_size << lod_index;
 			const int hs = lod_block_size >> 1;
 			const Vector3 block_center_local(block.grid_position * lod_block_size + Vector3i(hs, hs, hs));
-			const float distance_squared = cam_pos_local.distance_squared_to(block_center_local);
+			// Per-instance shader fades can still be visible on a corner of a distant block.
+			// Test the block box instead of padding every center distance by half its diagonal.
+			Vector3 delta = cam_pos_local - block_center_local;
+			if (bounds_range > 0.f) {
+				const Vector3 extent(hs, hs, hs);
+				delta -= delta.clamp(-extent, extent);
+			}
+			const float distance_squared = delta.length_squared();
 
 			// Compute current mesh LOD index (note, block.current_mesh_lod can totally be out of range due to eventual
 			// config changes, or even as a way to force an update. This will bring it back in range)

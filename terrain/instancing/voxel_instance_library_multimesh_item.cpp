@@ -504,6 +504,11 @@ void VoxelInstanceLibraryMultiMeshItem::set_hide_beyond_max_lod(bool enabled) {
 	_hide_beyond_max_lod = enabled;
 }
 
+void VoxelInstanceLibraryMultiMeshItem::set_mesh_lod_range_from_bounds(float distance) {
+	ERR_FAIL_COND(distance < 0.f);
+	_mesh_lod_range_from_bounds = distance;
+}
+
 void VoxelInstanceLibraryMultiMeshItem::set_removal_behavior(const RemovalBehavior rb) {
 	_removal_behavior = rb;
 }
@@ -664,6 +669,10 @@ void VoxelInstanceLibraryMultiMeshItem::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("_set_mesh_lod2_distance_ratio", "ratio"), &Self::_b_set_mesh_lod2_distance_ratio);
 	ClassDB::bind_method(D_METHOD("_set_mesh_lod3_distance_ratio", "ratio"), &Self::_b_set_mesh_lod3_distance_ratio);
 
+	ClassDB::bind_method(
+			D_METHOD("set_mesh_lod_range_from_bounds", "distance"), &Self::set_mesh_lod_range_from_bounds
+	);
+	ClassDB::bind_method(D_METHOD("get_mesh_lod_range_from_bounds"), &Self::get_mesh_lod_range_from_bounds);
 	ClassDB::bind_method(D_METHOD("set_hide_beyond_max_lod", "enabled"), &Self::set_hide_beyond_max_lod);
 	ClassDB::bind_method(D_METHOD("get_hide_beyond_max_lod"), &Self::get_hide_beyond_max_lod);
 
@@ -825,6 +834,12 @@ void VoxelInstanceLibraryMultiMeshItem::_bind_methods() {
 
 	ADD_PROPERTY(
 			PropertyInfo(Variant::BOOL, "hide_beyond_max_lod"), "set_hide_beyond_max_lod", "get_hide_beyond_max_lod"
+	);
+
+	ADD_PROPERTY(
+			PropertyInfo(Variant::FLOAT, "mesh_lod_range_from_bounds"),
+			"set_mesh_lod_range_from_bounds",
+			"get_mesh_lod_range_from_bounds"
 	);
 
 	ADD_GROUP("Removal", "");
