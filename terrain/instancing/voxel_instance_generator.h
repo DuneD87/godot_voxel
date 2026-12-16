@@ -146,6 +146,8 @@ public:
 	Ref<Noise> get_noise() const;
 
 	void set_noise_graph(Ref<pg::VoxelGraphFunction> func);
+	// Reuse a graph already assigned to another generator, without recompiling it.
+	void set_precompiled_noise_graph(Ref<pg::VoxelGraphFunction> func);
 	Ref<pg::VoxelGraphFunction> get_noise_graph() const;
 
 	void set_noise_dimension(Dimension dim);
@@ -194,6 +196,7 @@ public:
 private:
 	void _on_noise_changed();
 	void _on_noise_graph_changed();
+	void set_noise_graph_internal(Ref<pg::VoxelGraphFunction> func, bool compile);
 
 	PackedInt32Array _b_get_voxel_material_filter_array() const;
 	void _b_set_voxel_material_filter_array(PackedInt32Array material_indices);

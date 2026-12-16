@@ -18,6 +18,11 @@ Resumen:
   bloque más próximo a la cámara. Permite conservar los bloques de árboles hasta el final del
   fundido por instancia sin dibujar todos los bloques de una esfera ampliada en media diagonal.
   Con 0 se mantienen la distancia al centro y el alcance del LOD del terreno.
+- `VoxelInstanceGenerator.set_precompiled_noise_graph(graph)` permite compartir el grafo ya
+  compilado de otro generador. El grafo debe seguir intacto desde la compilación. Asignar
+  `noise_graph` de la forma habitual sigue compilándolo. En landnam el programa de densidad
+  se comparte entre bandas y variantes durante una carga del planeta, sin volver a procesar
+  las imágenes de relieve, ríos, caminos y poblados.
 - `VoxelInstanceGenerator.EMIT_FROM_SURFACE_LATTICE` (`lattice_seed`, `lattice_radius`): posiciones de una
   rejilla fija con ruido sobre una esfera-cubo alrededor del origen del instancer, no de la malla de cada
   bloque, y aleatorios por punto (filtros, giro, escala). Items en distintas bandas de LOD con la misma

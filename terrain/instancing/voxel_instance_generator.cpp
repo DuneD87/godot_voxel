@@ -2161,6 +2161,15 @@ Ref<Noise> VoxelInstanceGenerator::get_noise() const {
 }
 
 void VoxelInstanceGenerator::set_noise_graph(Ref<pg::VoxelGraphFunction> func) {
+	set_noise_graph_internal(func, true);
+}
+
+void VoxelInstanceGenerator::set_precompiled_noise_graph(Ref<pg::VoxelGraphFunction> func) {
+	ERR_FAIL_COND(func.is_null() || !func->is_compiled());
+	set_noise_graph_internal(func, false);
+}
+
+void VoxelInstanceGenerator::set_noise_graph_internal(Ref<pg::VoxelGraphFunction> func, bool compile) {
 	{
 		ShortLockScope slock(_ptr_settings_lock);
 
@@ -2181,8 +2190,10 @@ void VoxelInstanceGenerator::set_noise_graph(Ref<pg::VoxelGraphFunction> func) {
 		_noise_graph = func;
 
 		if (_noise_graph.is_valid()) {
-			// Compile on assignment because there isn't really a good place to do it...
-			func->compile(Engine::get_singleton()->is_editor_hint());
+			// Normal assignments may contain edits. Only reuse a program on explicit request.
+			if (compile) {
+				func->compile(Engine::get_singleton()->is_editor_hint());
+			}
 
 			_noise_graph->connect(
 					VoxelStringNames::get_singleton().changed,
@@ -2511,6 +2522,9 @@ void VoxelInstanceGenerator::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_noise"), &Self::get_noise);
 
 	ClassDB::bind_method(D_METHOD("set_noise_graph", "graph"), &Self::set_noise_graph);
+	ClassDB::bind_method(
+			D_METHOD("set_precompiled_noise_graph", "graph"), &Self::set_precompiled_noise_graph
+	);
 	ClassDB::bind_method(D_METHOD("get_noise_graph"), &Self::get_noise_graph);
 
 	ClassDB::bind_method(D_METHOD("set_noise_dimension", "dim"), &Self::set_noise_dimension);
