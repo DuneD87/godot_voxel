@@ -11,6 +11,7 @@
 #include "../../util/godot/direct_multimesh_instance.h"
 #include "../../util/math/box3i.h"
 #include "../../util/memory/memory.h"
+#include "../../util/tasks/cancellation_token.h"
 #include "instance_library_item_listener.h"
 #include "up_mode.h"
 
@@ -409,7 +410,7 @@ private:
 		uint8_t lod_index = 0;
 		// If true, the block is waiting to be populated asynchronously. We create blocks in this state so when async
 		// generation completes, we can check if the block is still present.
-		// TODO Unused?
+		// Such blocks are not saved.
 		bool pending_instances = false;
 		// Used for distance-filtered colliders feature
 		bool distance_colliders_active = false;
@@ -467,6 +468,10 @@ private:
 		StdUnorderedSet<Vector3i> edited_data_blocks;
 
 		std::shared_ptr<InstancerQuickReloadingCache> quick_reload_cache;
+
+		// Tokens of the loading and generation tasks of each mesh block, cancelled when it exits.
+		// Keys follow the mesh block coordinate system.
+		StdUnorderedMap<Vector3i, TaskCancellationToken> loading_tokens;
 
 		// FixedArray<MeshLodDistances, VoxelInstanceLibraryMultiMeshItem::MAX_MESH_LODS> mesh_lod_distances;
 	};

@@ -3,6 +3,7 @@
 #include "../godot/classes/time.h"
 #include "../profiling.h"
 #include "../string/format.h"
+#include <algorithm>
 
 namespace zylann {
 
@@ -204,6 +205,7 @@ void ThreadedTaskRunner::thread_func(ThreadData &data) {
 
 				// Move tasks from the staging queue.
 				// Lock with minimal risk of blocking the main thread, it should be very short.
+				const size_t first_new_task = _tasks.size();
 				if (_staged_tasks_mutex.try_lock()) {
 					append_array(_tasks, _staged_tasks);
 					_staged_tasks.clear();
@@ -217,6 +219,13 @@ void ThreadedTaskRunner::thread_func(ThreadData &data) {
 					// tasks, which can take more than a few seconds to be processed. A player can move fast and the
 					// priority location can change. Some tasks can even become irrelevant before they are run,so we
 					// may remove them from the list so they don't slow down the process.
+					struct TaskComparator {
+						inline bool operator()(const TaskItem &a, const TaskItem &b) const {
+							// Tasks with highest priority come last (easier pop back)
+							return a.cached_priority < b.cached_priority;
+						}
+					};
+
 					const uint64_t now = Time::get_singleton()->get_ticks_msec();
 					if (now - _last_priority_update_time_ms > _priority_update_period_ms) {
 						ZN_PROFILE_SCOPE_NAMED("Sorting");
@@ -238,16 +247,23 @@ void ThreadedTaskRunner::thread_func(ThreadData &data) {
 							}
 						}
 
-						struct TaskComparator {
-							inline bool operator()(const TaskItem &a, const TaskItem &b) const {
-								// Tasks with highest priority come last (easier pop back)
-								return a.cached_priority < b.cached_priority;
-							}
-						};
 						SortArray<TaskItem, TaskComparator> sorter;
 						sorter.sort(_tasks.data(), _tasks.size());
 
 						_last_priority_update_time_ms = Time::get_singleton()->get_ticks_msec();
+
+					} else if (first_new_task < _tasks.size()) {
+						// Put new tasks where they belong among those already sorted. Left at the end until the next
+						// update, they would run first whatever their priority is. When tasks keep spawning others
+						// (meshing and then instancing), that could hold back everything else in the queue.
+						ZN_PROFILE_SCOPE_NAMED("Insert new tasks");
+						for (size_t i = first_new_task; i < _tasks.size(); ++i) {
+							_tasks[i].cached_priority = _tasks[i].task->get_priority();
+						}
+						std::sort(_tasks.begin() + first_new_task, _tasks.end(), TaskComparator());
+						std::inplace_merge(
+								_tasks.begin(), _tasks.begin() + first_new_task, _tasks.end(), TaskComparator()
+						);
 					}
 
 					// Pick task with highest priority if possible

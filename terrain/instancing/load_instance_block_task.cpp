@@ -25,7 +25,9 @@ LoadInstanceChunkTask::LoadInstanceChunkTask(
 		const uint8_t lod_index,
 		const uint8_t instance_block_size,
 		const uint8_t data_block_size,
-		const UpMode up_mode
+		const UpMode up_mode,
+		const PriorityDependency priority_dependency,
+		const TaskCancellationToken cancellation_token
 ) :
 		_output_queue(output_queue),
 		_stream(stream),
@@ -39,7 +41,9 @@ LoadInstanceChunkTask::LoadInstanceChunkTask(
 		_lod_index(lod_index),
 		_instance_block_size(instance_block_size),
 		_data_block_size(data_block_size),
-		_up_mode(up_mode) //
+		_up_mode(up_mode),
+		_priority_dependency(priority_dependency),
+		_cancellation_token(cancellation_token) //
 {
 #ifdef DEBUG_ENABLED
 	ZN_ASSERT(_output_queue != nullptr);
@@ -49,6 +53,10 @@ LoadInstanceChunkTask::LoadInstanceChunkTask(
 		ZN_PRINT_ERROR("_instance_block_size < _data_block_size is not supported");
 	}
 #endif
+}
+
+bool LoadInstanceChunkTask::is_cancelled() {
+	return _cancellation_token.is_valid() && _cancellation_token.is_cancelled();
 }
 
 void LoadInstanceChunkTask::run(ThreadedTaskContext &ctx) {
@@ -247,6 +255,8 @@ void LoadInstanceChunkTask::run(ThreadedTaskContext &ctx) {
 						task->voxel_generator = _voxel_generator;
 						task->transforms = std::move(layer.transforms);
 						task->output_queue = _output_queue;
+						task->priority_dependency = _priority_dependency;
+						task->cancellation_token = _cancellation_token;
 
 						task_scheduler.push_main_task(task);
 					}

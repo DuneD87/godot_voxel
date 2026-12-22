@@ -1,9 +1,11 @@
 #ifndef ZN_VOXEL_GENERATE_INSTANCES_BLOCK_TASK_H
 #define ZN_VOXEL_GENERATE_INSTANCES_BLOCK_TASK_H
 
+#include "../../engine/priority_dependency.h"
 #include "../../generators/voxel_generator.h"
 #include "../../util/containers/std_vector.h"
 #include "../../util/godot/core/array.h"
+#include "../../util/tasks/cancellation_token.h"
 #include "../../util/tasks/threaded_task.h"
 #include "instancer_task_output_queue.h"
 #include "up_mode.h"
@@ -31,12 +33,17 @@ public:
 	// Can be pre-populated by edited transforms
 	StdVector<Transform3f> transforms;
 	std::shared_ptr<InstancerTaskOutputQueue> output_queue;
+	PriorityDependency priority_dependency;
+	// Cancelled when the mesh block exits
+	TaskCancellationToken cancellation_token;
 
 	const char *get_debug_name() const override {
 		return "GenerateInstancesBlock";
 	}
 
 	void run(ThreadedTaskContext &ctx) override;
+	TaskPriority get_priority() override;
+	bool is_cancelled() override;
 };
 
 } // namespace zylann::voxel

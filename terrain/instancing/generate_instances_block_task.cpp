@@ -1,4 +1,5 @@
 #include "generate_instances_block_task.h"
+#include "../../constants/voxel_constants.h"
 #include "../../util/godot/classes/array_mesh.h"
 #include "../../util/profiling.h"
 
@@ -47,6 +48,16 @@ void GenerateInstancesBlockTask::run(ThreadedTaskContext &ctx) {
 		o.render_block_position = mesh_block_grid_position;
 		o.transforms = std::move(transforms);
 	}
+}
+
+TaskPriority GenerateInstancesBlockTask::get_priority() {
+	// Without a priority of their own, these tasks had the highest one, and the terrain around the viewer had to wait
+	// until every instance of every loaded block was generated.
+	return priority_dependency.evaluate(lod_index, constants::TASK_PRIORITY_INSTANCES_BAND2, nullptr);
+}
+
+bool GenerateInstancesBlockTask::is_cancelled() {
+	return cancellation_token.is_valid() && cancellation_token.is_cancelled();
 }
 
 } // namespace zylann::voxel

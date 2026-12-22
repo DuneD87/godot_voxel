@@ -9,6 +9,11 @@ Resumen:
 - Presupuestos por fotograma que de verdad cortan: colisión del instancer tras cada bloque, colisión del
   terreno en trozos (`deferred_collision_min_lod`, `collision_build_budget_usec`) y retirada de bloques del
   instancer (`block_exit_budget_microseconds`). Por defecto todo se comporta como el original.
+- Las instancias se generan después de las mallas del terreno (`TASK_PRIORITY_INSTANCES_BAND2`) y por
+  distancia. Antes sus tareas no tenían prioridad propia, recibían la máxima y el terreno de alrededor
+  esperaba a todas. Además, `ThreadedTaskRunner` coloca cada tarea nueva en su sitio de la cola: antes las
+  nuevas se ejecutaban primero, sin mirar su prioridad, hasta la siguiente ordenación (200 ms). Las tareas
+  de un bloque que sale se cancelan, y guardar un bloque con capas aún sin generar ya no las guarda vacías.
 - `VoxelInstancer.get_instance_transforms_in_sphere()`, `get_instances_revision()`, `get_statistics()`;
   `VoxelLodTerrain.shadow_casting_max_lod` y contadores acumulados en `get_statistics()`.
 - `VoxelLodTerrain.lod_hysteresis` (streaming por cajas): ir y volver sobre el borde de un bloque ya no

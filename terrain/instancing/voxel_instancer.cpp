@@ -1407,6 +1407,12 @@ void VoxelInstancer::on_mesh_block_exit(const Vector3i render_grid_position, con
 
 	Lod &lod = _lods[lod_index];
 
+	auto token_it = lod.loading_tokens.find(render_grid_position);
+	if (token_it != lod.loading_tokens.end()) {
+		token_it->second.cancel();
+		lod.loading_tokens.erase(token_it);
+	}
+
 	BufferedTaskScheduler &scheduler = BufferedTaskScheduler::get_for_current_thread();
 
 	const bool can_save = _parent != nullptr && _parent->get_stream().is_valid();
@@ -1714,6 +1720,7 @@ void VoxelInstancer::update_block_from_transforms(
 	ERR_FAIL_COND(_blocks[block_index] == nullptr);
 #endif
 	Block &block = *_blocks[block_index];
+	block.pending_instances = false;
 
 	// Update multimesh
 	const VoxelInstanceLibraryMultiMeshItem *item = Object::cast_to<VoxelInstanceLibraryMultiMeshItem>(&item_base);
@@ -1985,6 +1992,17 @@ void VoxelInstancer::create_render_blocks(
 		create_block(layer, layer_id, render_grid_position, true);
 	}
 
+	const int lod_block_size = render_block_size << lod_index;
+	PriorityDependency priority_dependency;
+	priority_dependency.shared = VoxelEngine::get_singleton().get_shared_viewers_data_from_default_world();
+	priority_dependency.world_position = to_vec3f(get_global_transform().xform(
+			Vector3(render_grid_position * lod_block_size + Vector3iUtil::create(lod_block_size / 2))
+	));
+	priority_dependency.drop_distance_squared = 0.f; // Unused, these tasks have a cancellation token
+
+	TaskCancellationToken cancellation_token = TaskCancellationToken::create();
+	lod.loading_tokens[render_grid_position] = cancellation_token;
+
 	LoadInstanceChunkTask *task = ZN_NEW(LoadInstanceChunkTask(
 			_loading_results,
 			stream,
@@ -1998,7 +2016,9 @@ void VoxelInstancer::create_render_blocks(
 			lod_index,
 			render_block_size,
 			data_block_size,
-			_up_mode
+			_up_mode,
+			priority_dependency,
+			cancellation_token
 	));
 
 	VoxelEngine::get_singleton().push_async_io_task(task);
@@ -2057,6 +2077,11 @@ SaveBlockDataTask *VoxelInstancer::save_block(
 		CRASH_COND(render_block_index >= _blocks.size());
 #endif
 		Block &render_block = *_blocks[render_block_index];
+
+		if (render_block.pending_instances) {
+			// Saving it now would write an empty layer, and its instances would never be generated again
+			continue;
+		}
 
 		block_data->layers.push_back(InstanceBlockData::LayerData());
 		InstanceBlockData::LayerData &layer_data = block_data->layers.back();
